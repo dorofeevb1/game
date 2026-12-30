@@ -1,0 +1,17 @@
+{
+  "accelerate": "w",
+  "brake_reverse": "s",
+  "left": "a",
+  "right": "d",
+  "handbrake": "space",
+  "shift_up": "e",
+  "shift_down": "q",
+  "camera": "c",
+  "garage": "g",
+  "job": "j",
+  "interact": "f",
+  "weather": "p",
+  "save": "f5",
+  "load": "f9",
+  "quit": "escape"
+}

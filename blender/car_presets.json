@@ -1,0 +1,7 @@
+[
+  {"id": "mizunagi_130", "name": "Mizunagi 130", "body": "body_teal", "style": "hatchback", "wheelbase": 2.4},
+  {"id": "akebara_160", "name": "Akebara 160", "body": "body_red", "style": "coupe", "wheelbase": 2.44},
+  {"id": "yunagi_wagon", "name": "Yunagi Wagon", "body": "body_yellow", "style": "wagon", "wheelbase": 2.58},
+  {"id": "kisaribi_s", "name": "Kisaribi S", "body": "body_purple", "style": "sport", "wheelbase": 2.48},
+  {"id": "kitashio_l", "name": "Kitashio L", "body": "body_silver", "style": "sedan", "wheelbase": 2.73}
+]
