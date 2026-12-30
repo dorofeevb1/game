@@ -19,9 +19,10 @@ from panda3d.core import (
     PointLight,
     TextNode,
     Texture,
-    TransparencyAttrib,
     Vec3,
 )
+
+from lighting import finish, light_pool, nearby_lights
 
 BOUNDS = (-146, 146, -116, 121)
 # Visual apron only. Driving collision remains BOUNDS; this keeps the camera from
@@ -140,12 +141,10 @@ def surface_texture(name, colors):
     return texture
 
 
-def patch_face(x, y, width, length, z, rng):
-    points = []
-    for i in range(13):
-        angle, edge = tau * i / 13, rng.uniform(.72, 1)
-        points.append((x + cos(angle) * width * edge, y + sin(angle) * length * edge, z))
-    return [((x, y, z), a, b) for a, b in pairwise(points + points[:1])]
+ASPHALT_FINISH = finish(.80, (.08, .08, .08))
+WET_ASPHALT = finish(.26, (.28, .34, .41))
+GRAVEL_FINISH = finish(.94, (.03, .025, .02))
+CONCRETE_FINISH = finish(.69, (.10, .09, .08))
 
 
 class World:
@@ -158,6 +157,7 @@ class World:
         self.road_surface = None
         self.lane_surfaces = {}
         self.fixture_lights = []
+        self.active_fixtures = set()
         self.aggregate = surface_texture("packed aggregate", (.63, .59, .54))
         rng = Random(82)
         self.shoreline()
@@ -197,7 +197,6 @@ class World:
             self.prop("nature/tree_pineDefaultA", x, rng.uniform(123, 140), rng.uniform(5, 9))
         self.dress(rng)
         self.frontages()
-        self.set_fixture_lighting(.45)
         for model in self.models.values():
             model.remove_node()
         self.models.clear()
@@ -206,6 +205,7 @@ class World:
     def ground(self, name, faces, color, tile=3):
         node = mesh(self.root, name, faces, color, tile=tile)
         node.set_texture(self.aggregate, 1)
+        node.set_material(CONCRETE_FINISH if tile == 1.6 else GRAVEL_FINISH, 1)
         return node
 
     def shoreline(self):
@@ -238,6 +238,7 @@ class World:
         faces += [quad(0, y, 284, 12, .014) for y in ROAD_Y]
         self.road_surface = mesh(self.root, "tiled asphalt", faces, ASPHALT, tile=3)
         self.road_surface.set_texture(texture, 1)
+        self.road_surface.set_shader_auto()
         stripes, worn, walks, curbs, gutters, grates = [], [], [], [], [], []
         rng = Random(11)
         for at, axes, crossings, limit, left in ((quad, ROAD_X, ROAD_Y, 111, 1),
@@ -319,51 +320,66 @@ class World:
     def surface_water(self):
         rng = Random(53)
         node = self.root.attach_new_node("puddles and wet patches")
-        film, water, sky, mud = [], [], [], []
+        self.wet_glints = []
         for x, y, width, length in ((-4.1, 38, .79, 3.3), (3.4, 57, 1.17, 3.1),
                                     (4.6, 69, .73, 2.4), (29, 70.7, 3.4, .82),
                                     (68, 78.9, 3.1, 1.13), (114, 70.8, 3.3, .81),
-                                    (-3.9, -17, .9, 3.3), (-80.7, -58, .86, 2.7),
+                                     (2.9, 35, .76, 2.45), (3.2, 41, .68, 3.2),
+                                     (-3.9, -17, .9, 3.3), (-80.7, -58, .86, 2.7),
                                     (79.9, 34, .71, 2.3), (84.7, 98, 1.19, 3.4)):
-            film.extend(patch_face(x, y, width * 1.30, length * 1.40, .029, rng))
-            water.extend(patch_face(x, y, width, length, .031, rng))
-            sky.extend(quad(x, y + dy, width * .8, .032, .033) for dy in (-.24, .12, .43))
+            angle = rng.uniform(-12, 12)
+            film = light_pool(node, x, y, .035, width * 1.25, length, angle)
+            film.set_color(.06, .09, .13, .36)
+            glint = light_pool(node, x + .08, y - .20, .036, width * .67, length * .82, angle)
+            self.wet_glints.append(glint)
         for kind, x, start, end, width in SIDE_ROADS:
             for dx, y, length in ((-.95, (start + end) / 2, 1.8), (1.19, (start + 2 * end) / 3, 1.3)):
-                target = mud if kind == "gravel" else water
-                target.extend(patch_face(x + dx, y, width * .17, length, .031, rng))
-        layers = (("dark wet aggregate", film, (.21, .24, .24, .37)),
-                  ("rainwater", water, (.36, .44, .48, .54)),
-                  ("soft mud", mud, (.32, .27, .21, .68)),
-                  ("sky glints", sky, (.60, .67, .69, .29)))
-        for order, (name, faces, color) in enumerate(layers):
-            surface = mesh(node, name, faces, color)
-            surface.set_transparency(TransparencyAttrib.M_alpha)
-            surface.set_depth_write(False)
-            surface.set_bin("fixed", order)
+                patch = light_pool(node, x + dx, y, .032, width * .24, length)
+                patch.set_color(*((.29, .20, .12, .66) if kind == "gravel" else (.30, .40, .46, .32)))
         return node
 
-    def set_raining(self, raining):
+    def set_raining(self, raining, sky=(.44, .54, .62)):
         if raining:
             self.puddles.show()
+            for glint in self.wet_glints:
+                glint.set_color(*(channel * .58 + .28 for channel in sky), .48)
         else:
             self.puddles.hide()
+        self.road_surface.set_color_scale(*((.73, .78, .85, 1) if raining else (1, 1, 1, 1)))
+        self.road_surface.set_material(WET_ASPHALT if raining else ASPHALT_FINISH, 1)
 
-    def set_fixture_lighting(self, strength):
-        for light in self.fixture_lights:
-            light.set_color((.82 * strength, .51 * strength, .26 * strength, 1))
+    def set_fixture_lighting(self, x, y, strength, wet):
+        nearest = nearby_lights([item[0] for item in self.fixture_lights], x, y)
+        active = set(nearest) if strength > .08 else set()
+        for i in self.active_fixtures - active:
+            self.root.clear_light(self.fixture_lights[i][1])
+        for i in active - self.active_fixtures:
+            self.root.set_light(self.fixture_lights[i][1])
+        self.active_fixtures = active
+        for i, (_, light, bulb, pool, tint) in enumerate(self.fixture_lights):
+            intensity = strength * nearest.get(i, 0)
+            light.node().set_color(tuple(channel * 1.12 * intensity for channel in tint) + (1,))
+            bulb.set_color(*(channel * (.40 + .60 * strength) for channel in tint), 1)
+            pool.set_color(*tint, strength * (.42 + .28 * wet) * min(1, nearest.get(i, 0) * 2.4))
+            pool.show() if intensity > .01 else pool.hide()
 
-    def street_light(self, x, y, height, heading, surface):
-        root = self.prop("roads/light-curved", x, y, height, heading)
-        # An inward-facing arm extends by one sixth of the model height.
-        offset = (1 if heading == -90 else -1) * height * .13
-        box(root, "opal diffuser", (offset, 0, height - .14), (.26, .25, .055), (.94, .72, .43, 1)).set_light_off()
-        light = PointLight("neighborhood lamp")
-        light.set_attenuation((1, 0, .027))
+    def light_fixture(self, bulb, x, y, height, ground_x, tint):
+        light = PointLight("limited fixture")
+        light.set_attenuation((1, .14, .028))
+        light.set_max_distance(16)
         fixture = self.root.attach_new_node(light)
-        fixture.set_pos(x + offset, y, height - .33)
-        surface.set_light(fixture)
-        self.fixture_lights.append(light)
+        fixture.set_pos(x, y, height)
+        pool = light_pool(self.root, ground_x, y, .037, 3.8, 6.7)
+        bulb.set_light_off()
+        self.fixture_lights.append(((x, y), fixture, bulb, pool, tint))
+
+    def street_light(self, x, y, height, ground_x, z=0):
+        self.prop("roads/light-curved", x, y, height, -90, z=z)
+        # An inward-facing arm extends by one sixth of the model height.
+        offset = height * .16
+        bulb = box(self.root, "opal diffuser", (x + offset, y, z + height - .14),
+                   (.30, .30, .08), (1, .72, .39, 1))
+        self.light_fixture(bulb, x + offset, y, z + height - .25, ground_x, (1, .66, .32))
 
     def prop(self, asset, x, y, height, heading=0, footprint=None, z=0):
         if asset not in self.models:
@@ -405,10 +421,11 @@ class World:
             for y in pole_positions:
                 self.prop("roads/electricity-pole-single", x + 7.55, y, 6.5)
                 if y in (-43, 14, 63):
-                    self.prop("roads/light-curved", x - 7.2, y, 4.9, -90, z=.095)
+                    self.street_light(x - 7.2, y, 4.9, x - 3.0, z=.095)
             for start, end in pairwise(pole_positions):
                 self.prop("roads/electricity-wires", x + 7.55, (start + end) / 2, .70, 90,
                           footprint=(2.25, end - start), z=5.42)
+        self.street_light(-7.2, 42, 4.9, -3.0, z=.095)
         for x, y in ((-9, -12), (9, 12), (-94, 62), (94, -62), (76, 62), (-76, -62)):
             self.prop("roads/road-sign-warning", x, y, 2.35, 90 if y < 0 else -90)
         for x, y in ((14, -18), (22, -19), (-109, 20), (-105, 17), (66, 23), (20, 37)):
@@ -489,6 +506,12 @@ class World:
                                       (10.2, 43.1, -90, (.19, .41, .47, 1)),
                                       (112, 90, 43, (.54, .23, .16, 1))):
             self.vending(x, y, color, heading)
+        for x, y, width, tint in ((11.0, 43.9, 2.6, (1, .78, .53)),
+                                  (11.0, 48.4, 2.6, (.59, .87, 1)),
+                                  (11.94, -25.5, 3.0, (1, .71, .47)),
+                                  (8.4, 17.4, 2.3, (.66, .92, .85))):
+            window = box(self.root, "lit shop glazing", (x, y, 1.85), (.09, width, .70), (*tint, 1))
+            self.light_fixture(window, x - .24, y, 1.67, x - 6, tint)
         for x, y, heading in ((11, 49.5, -90), (11, 51.2, -90), (111, 95, 0)):
             bench = box(root, "timber seat", (x, y, .56), (1.42, .42, .11), (.47, .32, .22, 1))
             bench.set_h(heading)
@@ -502,7 +525,7 @@ class World:
                 self.prop("roads/electricity-pole-single", x + 5.0, y + direction * dy, 5.6)
             self.prop("roads/electricity-wires", x + 5, y + direction * 17.5, .57, 90,
                       footprint=(1.9, 15), z=4.68)
-            self.street_light(x - 4.5, y + direction * 19, 4.4, -90, self.lane_surfaces[x, direction])
+            self.street_light(x - 4.5, y + direction * 19, 4.4, x)
             self.prop("roads/road-sign-warning", x + 4.35, y + direction * 7.2, 1.95, 180 if direction < 0 else 0)
             for dy in (15, 20, 25):
                 self.solid_prop("roads/construction-fence", x - 5.9, y + direction * dy, 1.30,

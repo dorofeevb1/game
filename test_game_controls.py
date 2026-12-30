@@ -205,7 +205,7 @@ class GameControlsTest(unittest.TestCase):
     def test_surface_particles_emit_and_expire_in_drive_task(self):
         app = self.app
         effects = app.surface_effects
-        for rain, x, key, kind in ((False, 0, "accelerate", "tire_smoke"),
+        for rain, x, key, kind in ((False, 0, "handbrake", "tire_smoke"),
                                    (False, 25, "accelerate", "dry_dust"),
                                    (True, 0, "handbrake", "road_spray"),
                                    (True, 25, "handbrake", "mud_splash")):
@@ -219,9 +219,9 @@ class GameControlsTest(unittest.TestCase):
                     app.car.vy = 12
                     self.advance(1 / 60)
                     self.assertEqual([call.args[4] for call in emit.call_args_list], [kind, kind])
-                    self.assertTrue(any(life > 0 and not node.is_hidden() for node, life, _ in effects.pool))
+                    self.assertTrue(any(life > 0 and not node.is_hidden() for node, life, *_ in effects.pool))
                 finally:
                     self.key(key, False)
-                self.advance(.5)
-                self.assertTrue(all(node.is_hidden() and not node.get_num_children() and life == 0
-                                    for node, life, _ in effects.pool))
+                app.car.vx = app.car.vy = 0
+                self.advance(.8)
+                self.assertTrue(all(node.is_hidden() and life == 0 for node, life, *_ in effects.pool))

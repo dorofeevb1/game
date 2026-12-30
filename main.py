@@ -16,8 +16,13 @@ try:
         DirectionalLight,
         Filename,
         Fog,
+        Geom,
+        GeomTriangles,
+        GeomVertexReader,
         LineSegs,
         Material,
+        MaterialAttrib,
+        PNMImage,
         PointLight,
         TextNode,
         Texture,
@@ -30,8 +35,9 @@ except ModuleNotFoundError as error:
         raise
     raise SystemExit("Panda3D not installed. See README.md for Windows setup.") from None
 
-from driving import CARS, Vehicle, clamp
+from driving import CARS, Vehicle
 from effects import SurfaceEffects
+from lighting import finish, light_pool, light_state
 from rain import generate_drops
 from progress import (
     JOBS,
@@ -42,7 +48,7 @@ from progress import (
     read_save,
     write_save,
 )
-from world import BOUNDS, LOCATIONS, ROAD_ROUTE, World, peak
+from world import BOUNDS, LOCATIONS, ROAD_ROUTE, SIDE_ROADS, World, box, peak
 
 HERE = Path(__file__).resolve().parent
 SAVE_FILE = HERE / "save.json"
@@ -78,6 +84,8 @@ class Shiosaki(ShowBase):
         self.car_assets = self.render.attach_new_node("car asset templates")
         self.car_assets.hide()
         self.car_templates = tuple(self.prepare_car(i) for i in range(len(CARS)))
+        for model in self.car_templates:
+            self.finish_car(model)
         self.player = self.asset_model(self.profile.car)
         self.traffic = [self.asset_model((i + 1) % len(CARS)) for i in range(len(CARS))]
         self.traffic_pos = []
@@ -103,14 +111,9 @@ class Shiosaki(ShowBase):
         self.sun = self.render.attach_new_node(sun)
         self.render.set_light(self.ambient)
         self.render.set_light(self.sun)
-        self.local_lights = self.make_local_lights()
         self.headlights = self.make_headlights()
-        self.road_materials = {}
-        for wet, specular, shininess in ((False, (.08, .09, .10, 1), 12), (True, (.42, .48, .55, 1), 58)):
-            material = Material()
-            material.set_specular(specular)
-            material.set_shininess(shininess)
-            self.road_materials[wet] = material
+        self.rain_light = 0.0
+        self.effect_wait = 0.0
         self.fog = Fog("sea haze")
         self.render.set_fog(self.fog)
         self.rain = self.make_rain()
@@ -163,7 +166,42 @@ class Shiosaki(ShowBase):
         scale = 2.40 / 10.513
         model.set_scale(scale)
         model.set_pos(.256 * scale, -.216 * scale, .172 * scale + .016)
+        self.separate_starter_glass(root, palette)
         return root
+
+    @staticmethod
+    def separate_starter_glass(root, palette):
+        # This specific atlas uses dark teal for glazing and includes interior trim in the same mesh.
+        body = root.find("**/Car")
+        source = body.node().get_geom(0)
+        data = source.get_vertex_data()
+        vertices, uvs = (GeomVertexReader(data, name) for name in ("vertex", "texcoord"))
+        image = PNMImage()
+        palette.store(image)
+        size = image.get_x_size()
+        glazing = []
+        while not vertices.is_at_end():
+            z = root.get_relative_point(body, vertices.get_data3()).z
+            u, v = uvs.get_data2()
+            r, g, b = image.get_xel(min(size - 1, max(0, int(u * size))),
+                                    min(size - 1, max(0, int((1 - v) * size))))
+            glazing.append(z > .82 and r < .23 and .30 < b < .62 and b > g + .03 and g > r + .12)
+        opaque, glass = (GeomTriangles(Geom.UH_static) for _ in range(2))
+        triangles = source.get_primitive(0).decompose()
+        for i in range(triangles.get_num_primitives()):
+            indices = [triangles.get_vertex(j) for j in range(triangles.get_primitive_start(i),
+                                                              triangles.get_primitive_end(i))]
+            (glass if all(glazing[j] for j in indices) else opaque).add_vertices(*indices)
+        original = body.node().get_geom_state(0)
+        for i, primitive in enumerate((opaque, glass)):
+            mesh = Geom(data)
+            mesh.add_primitive(primitive)
+            if i == 0:
+                body.node().set_geom(0, mesh)
+            else:
+                finish_glass = finish(.18, (.31, .42, .53))
+                finish_glass.set_diffuse((.055, .115, .16, 1))
+                body.node().add_geom(mesh, original.set_attrib(MaterialAttrib.make(finish_glass)))
 
     def prepare_car(self, variant):
         if variant == 0:
@@ -185,6 +223,24 @@ class Shiosaki(ShowBase):
         """Copy the same prepared variant for every gameplay role."""
         return self.car_templates[variant].copy_to(self.render)
 
+    @staticmethod
+    def finish_car(model):
+        for path in model.find_all_matches("**/+GeomNode"):
+            geometry = path.node()
+            inherited = path.get_state().get_attrib(MaterialAttrib)
+            for i, state in enumerate(geometry.get_geom_states()):
+                original = state.get_attrib(MaterialAttrib) or inherited
+                if original:
+                    material = Material(original.get_material())
+                    red, green, blue, _ = material.get_diffuse()
+                    glass = blue > green > red and red < .10
+                    tire = "wheel" in path.get_name().lower()
+                    material.set_roughness(.18 if glass else (.82 if tire else .38))
+                    material.set_specular((.31, .42, .53, 1) if glass else (.14, .14, .14, 1))
+                else:
+                    material = finish(.38, (.18, .18, .18))
+                geometry.set_geom_state(i, state.set_attrib(MaterialAttrib.make(material)))
+
     def make_rain(self):
         rain = self.render.attach_new_node("rain")
         rain.set_transparency(TransparencyAttrib.M_alpha)
@@ -192,41 +248,44 @@ class Shiosaki(ShowBase):
         self.rain_drops = []
         for x, y, z, length, speed in generate_drops():
             lines = LineSegs("drop")
-            lines.set_color(.48, .68, .84, .34)
-            lines.move_to(x, y, z)
-            lines.draw_to(x + .10, y, z + length)
+            lines.set_color(.64, .77, .87, .04)
+            lines.move_to(0, 0, length)
+            lines.set_color(.69, .80, .90, .44)
+            lines.draw_to(length * .11, -.05, 0)
             node = rain.attach_new_node(lines.create())
-            self.rain_drops.append((node, z, speed))
+            self.rain_drops.append((node, x, y, z, speed))
         return rain
 
     def update_rain(self, dt):
-        for node, start_z, speed in self.rain_drops:
-            node.set_z((start_z - self.elapsed * speed) % 18 - 1)
-
-    def make_local_lights(self):
-        lights = []
-        for index, (x, y) in enumerate((( -77.2, -43), (-77.2, 14), (-77.2, 63),
-                                         ( -7.2, -43), (-7.2, 14), (-7.2, 63),
-                                         ( 77.8, -43), (77.8, 14), (77.8, 63))):
-            light = PointLight(f"street lamp {index}")
-            light.set_color((1.0, .48, .18, 1))
-            light.set_attenuation((1, 0, .018))
-            node = self.render.attach_new_node(light)
-            node.set_pos(x, y, 4.5)
-            self.render.set_light(node)
-            lights.append(node)
-        return lights
+        for node, x, y, start_z, speed in self.rain_drops:
+            z = (start_z - self.elapsed * speed) % 15
+            node.set_pos(x + (15 - z) * .11, y, z - .3)
 
     def make_headlights(self):
+        self.vehicle_lighting = self.render.attach_new_node("player lighting")
+        self.head_pools, self.tail_pools, self.lenses = [], [], []
         result = []
         for index, offset in enumerate((-.65, .65)):
-            light = PointLight(f"headlight {index}")
-            light.set_color((.72, .86, 1.0, 1))
-            light.set_attenuation((1, 0, .045))
-            node = self.render.attach_new_node(light)
-            node.set_pos(offset, 1.15, .55)
-            self.render.set_light(node)
+            light = PointLight(f"headlight bounce {index}")
+            light.set_attenuation((1, .30, .11))
+            light.set_max_distance(10)
+            node = self.vehicle_lighting.attach_new_node(light)
+            node.set_pos(offset, 5.2, 1.0)
+            self.world.root.set_light(node)
+            self.head_pools.append(light_pool(self.vehicle_lighting, offset * 1.3, 10.1, .039, 3.2, 9.0))
+            self.tail_pools.append(light_pool(self.vehicle_lighting, offset, -3.2, .039, 1.3, 2.45))
+            front = box(self.vehicle_lighting, "headlamp lens", (offset, 2.08, .57), (.28, .035, .10), (1, 1, 1, 1))
+            rear = box(self.vehicle_lighting, "brake lens", (offset, -2.164, .535), (.30, .055, .074), (1, 0, 0, 1))
+            for part in (front, rear):
+                part.set_light_off()
+            self.lenses.append((front, rear))
             result.append(node)
+        light = PointLight("brake spill")
+        light.set_attenuation((1, .4, .25))
+        light.set_max_distance(7)
+        self.brake_light = self.vehicle_lighting.attach_new_node(light)
+        self.brake_light.set_pos(0, -2.45, .48)
+        self.world.root.set_light(self.brake_light)
         return result
 
     def bind_controls(self):
@@ -434,10 +493,6 @@ class Shiosaki(ShowBase):
         car = self.car
         self.player.set_pos(car.x, car.y, 0)
         self.player.set_h(degrees(car.heading))
-        for node in self.headlights:
-            node.reparent_to(self.player)
-        self.headlights[0].set_pos(-.65, 1.15, .55)
-        self.headlights[1].set_pos(.65, 1.15, .55)
         if self.first_person:
             self.player.hide()
         else:
@@ -450,39 +505,66 @@ class Shiosaki(ShowBase):
         self.camera.look_at(target + direction * (30 if self.first_person else 4))
         self.camera_reset = False
 
-        daylight = clamp(.13 + .98 * cos((self.hour - 12) * pi / 12), .11, 1)
-        brightness = daylight * (.72 if self.raining else 1)
-        self.ambient.node().set_color((.17 + .53 * brightness, .22 + .48 * brightness, .31 + .39 * brightness, 1))
-        self.sun.node().set_color((brightness * .68, brightness * .50, brightness * .36, 1))
-        self.sun.set_hpr((self.hour - 12) * 11, -15 - daylight * 60, 0)
-        night = 1 - daylight
-        lamp_strength = .12 + .88 * night
-        for node in self.local_lights:
-            node.node().set_color((lamp_strength, .42 * lamp_strength, .14 * lamp_strength, 1))
-        self.world.set_fixture_lighting(lamp_strength)
-        for node in self.headlights:
-            node.node().set_color((.35 + .65 * night, .48 + .52 * night, 1, 1))
-        wet = .88 if self.raining else 1.0
-        self.world.road_surface.set_color_scale(wet, wet, min(1, wet + .08), 1)
-        self.world.road_surface.set_material(self.road_materials[self.raining], 1)
-        self.world.set_raining(self.raining)
-        sky = (.065 + .45 * brightness, .08 + .58 * brightness, .18 + .59 * brightness)
-        self.fog.set_color(*sky)
-        self.fog.set_linear_range(45 if self.raining else 130, 190 if self.raining else 560)
-        self.setBackgroundColor(*sky)
-        if dt > 0 and car.speed > 4 and self.garage_choice is None and (self.held["handbrake"] or self.held["accelerate"]):
-            kind = self.surface_effects.surface(self.raining, World.on_road(car.x, car.y))
-            for side in (-.87, .87):
-                x = car.x - 1.65 * direction.x + side * direction.y
-                y = car.y - 1.65 * direction.y - side * direction.x
-                self.surface_effects.emit(x, y, .12, degrees(car.heading), kind)
-        self.surface_effects.update(dt)
+        self.update_lighting(dt, direction)
+        self.update_wheel_effects(dt, direction)
         if self.raining:
             self.rain.show()
-            self.rain.set_pos(car.x, car.y, 0)
+            self.rain.set_pos(car.x + direction.x * 4, car.y + direction.y * 4, 0)
             self.update_rain(dt)
         else:
             self.rain.hide()
+
+    def update_lighting(self, dt, direction):
+        car = self.car
+        self.rain_light += (float(self.raining) - self.rain_light) * min(1, dt * 5)
+        state = light_state(self.hour, self.rain_light)
+        self.ambient.node().set_color((*state.ambient, 1))
+        self.sun.node().set_color((*state.key, 1))
+        self.sun.set_hpr(state.heading, state.pitch, 0)
+        self.fog.set_color(*state.sky)
+        self.fog.set_linear_range(*state.fog)
+        self.setBackgroundColor(*state.sky)
+        self.world.set_fixture_lighting(car.x, car.y, state.fixtures, self.rain_light)
+        self.world.set_raining(self.raining, state.sky)
+
+        self.vehicle_lighting.set_pos(car.x, car.y, 0)
+        self.vehicle_lighting.set_h(degrees(car.heading))
+        braking = self.held["handbrake"] or (self.held["brake_reverse"] and car.vx * direction.x + car.vy * direction.y > 0)
+        tail = 1.0 if braking else state.fixtures * .39
+        self.brake_light.node().set_color((tail * .82, tail * .055, tail * .024, 1))
+        for i, (head, beam, spill, (front, rear)) in enumerate(zip(
+                self.headlights, self.head_pools, self.tail_pools, self.lenses)):
+            head.node().set_color((state.fixtures * .86, state.fixtures * .73, state.fixtures * .55, 1))
+            beam.set_color(1, .90, .71, state.fixtures * (.31 + .24 * self.rain_light))
+            spill.set_color(1, .10, .055, tail * (.37 + .15 * self.rain_light))
+            offset = (-1 if i == 0 else 1) * car.width * .35
+            front.set_pos(offset, car.length * .49, .57)
+            rear.set_pos(offset, -car.length * .506, .785 if self.profile.car == 0 else .60)
+            front.set_color(state.fixtures, state.fixtures * .92, state.fixtures * .73, 1)
+            rear.set_color(.34 + .66 * tail, .045 + .11 * tail, .027 + .06 * tail, 1)
+            front.show() if state.fixtures > .15 and not self.first_person else front.hide()
+            rear.show() if tail > .04 and not self.first_person else rear.hide()
+
+    def update_wheel_effects(self, dt, direction):
+        car = self.car
+        self.effect_wait -= dt
+        if dt > 0 and self.effect_wait <= 0 and self.garage_choice is None:
+            emitted = False
+            slip = abs(car.vx * direction.y - car.vy * direction.x) > max(1.05, car.speed * .13)
+            for side in (-1, 1):
+                lateral, rear = side * car.width * .43, car.spec.wheelbase / 2
+                x = car.x - rear * direction.x + lateral * direction.y
+                y = car.y - rear * direction.y - lateral * direction.x
+                paved = World.on_road(x, y) or any(kind == "lane" and abs(x - lane) < width / 2 and a < y < b
+                                                    for kind, lane, a, b, width in SIDE_ROADS)
+                kind = self.surface_effects.select(self.raining, paved, car.speed, slip or self.held["handbrake"])
+                if kind:
+                    heading = degrees(car.heading) + (180 if car.vx * direction.x + car.vy * direction.y < 0 else 0)
+                    self.surface_effects.emit(x, y, .12, heading, kind, amount=2)
+                    emitted = True
+            if emitted:
+                self.effect_wait = .047
+        self.surface_effects.update(dt)
 
     def update_hud(self):
         car, keys = self.car, self.keys
